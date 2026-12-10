@@ -64,3 +64,13 @@ jobs:
           if jq -e '.isDraft' "$RUNNER_TEMP/release.json" >/dev/null; then
             gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false --latest
           fi
+      - name: Test the public URLs used by the dials
+        working-directory: signed
+        run: |
+          mkdir "$RUNNER_TEMP/anonymous-download"
+          for file in poolcop-showroom.bin poolcop-production.bin SHA256SUMS.txt; do
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 5 --retry 3 --max-time 90 \
+              "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$file" \
+              --output "$RUNNER_TEMP/anonymous-download/$file"
+            cmp "$file" "$RUNNER_TEMP/anonymous-download/$file"
+          done
