@@ -1,0 +1,66 @@
+name: Publish signed dial firmware
+on:
+  push:
+    branches: ['publish/v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dial-release-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the signed release snapshot
+        run: |
+          git init --quiet .
+          git fetch --quiet --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+      - name: Verify both images and their release versions
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dial-verifier"
+          "$RUNNER_TEMP/dial-verifier/bin/pip" -q install esptool==5.7.0
+          cd signed
+          sha256sum --check SHA256SUMS.txt
+          for profile in showroom production; do
+            "$RUNNER_TEMP/dial-verifier/bin/python" -m espsecure verify-signature --version 2 --keyfile ../release-public.pem "poolcop-$profile.bin"
+          done
+          python3 - <<'PY'
+          import os, pathlib, re
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("publish/")
+          if not re.fullmatch(r"v(?:0|[1-9][0-9]{0,3})(?:\.(?:0|[1-9][0-9]{0,3})){2}", tag):
+              raise SystemExit("Invalid release branch")
+          for profile in ("showroom", "production"):
+              image = pathlib.Path(f"poolcop-{profile}.bin").read_bytes()
+              version = image[48:80].split(b"\0",1)[0].decode("ascii")
+              project = image[80:112].split(b"\0",1)[0].decode("ascii")
+              if version != f"{tag[1:]}-{profile}" or project != "compass_showroom_dial":
+                  raise SystemExit(f"Unexpected application in {profile} image")
+          PY
+      - name: Publish the verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: signed
+        run: |
+          tag="${GITHUB_REF_NAME#publish/}"
+          latest=$(gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json isLatest,tagName --jq '.[]|select(.isLatest)|.tagName')
+          if [[ -n "$latest" && "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" != "$tag" ]]; then
+            echo "A newer firmware release is already live"; exit 1
+          fi
+          if ! gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft > "$RUNNER_TEMP/release.json" 2>/dev/null; then
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Compass PoolCop Dial ${tag#v}" --notes "Signed applications for recoverable showroom dials and factory-provisioned customer dials. Choose the image matching your installed profile."
+            gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft > "$RUNNER_TEMP/release.json"
+          fi
+          if jq -e '.isDraft' "$RUNNER_TEMP/release.json" >/dev/null; then
+            gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber poolcop-showroom.bin poolcop-production.bin SHA256SUMS.txt
+          fi
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | (.digest | sub("^sha256:";"")) + "  " + .name' | sort > "$RUNNER_TEMP/github.sha256"
+          sha256sum poolcop-showroom.bin poolcop-production.bin SHA256SUMS.txt | sort | diff - "$RUNNER_TEMP/github.sha256"
+          if jq -e '.isDraft' "$RUNNER_TEMP/release.json" >/dev/null; then
+            gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false --latest
+          fi
